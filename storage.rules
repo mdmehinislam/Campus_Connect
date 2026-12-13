@@ -1,0 +1,244 @@
+
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // =====================================================
+    // COMMON HELPERS
+    // =====================================================
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(uid) {
+      return /databases/(default)/documents/users/$(uid);
+    }
+
+    function me() {
+      return firestore.get(userPath(request.auth.uid)).data;
+    }
+
+    function superAdmin() {
+      return signedIn() && me().role == 'Super Admin';
+    }
+
+    function programCoordinator() {
+      return signedIn() && me().role in ['Program Coordinator', 'Department Admin'];
+    }
+
+    function teacher() {
+      return signedIn() && me().role == 'Teacher';
+    }
+
+    function cr() {
+      return signedIn() &&
+        me().role in ['CR', 'Class Representative (CR)'];
+    }
+
+    function student() {
+      return signedIn() &&
+        me().role in ['Student', 'CR', 'Class Representative (CR)'];
+    }
+
+    function faculty() {
+      return superAdmin() || programCoordinator() || teacher();
+    }
+
+    function allowedNoteUploader() {
+      return teacher() || programCoordinator() || cr() || superAdmin();
+    }
+
+    function validNoteType() {
+      return request.resource.contentType.matches(
+        'application/pdf'
+      ) ||
+      request.resource.contentType.matches(
+        'application/msword'
+      ) ||
+      request.resource.contentType.matches(
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      ) ||
+      request.resource.contentType.matches(
+        'application/vnd.ms-powerpoint'
+      ) ||
+      request.resource.contentType.matches(
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      ) ||
+      request.resource.contentType.matches(
+        'image/(jpeg|png|webp)'
+      ) ||
+      request.resource.contentType.matches(
+        'video/(mp4|webm|quicktime)'
+      );
+    }
+
+
+    // =====================================================
+    // AVATARS
+    // =====================================================
+
+    match /avatars/{userId}/{fileName} {
+
+      allow read: if signedIn();
+
+      allow create, update: if signedIn() &&
+        request.auth.uid == userId &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+
+      allow delete: if signedIn() &&
+        request.auth.uid == userId;
+    }
+
+
+    // =====================================================
+    // NOTES
+    // Path:
+    // notes/{department}/{semester}/{courseCode}/{fileName}
+    // =====================================================
+
+    match /notes/{department}/{semester}/{courseCode}/{fileName} {
+
+      // Read own department and semester notes.
+      allow read: if signedIn() &&
+        (
+          superAdmin() ||
+          (
+            me().department == resource.metadata.department &&
+            me().semester == resource.metadata.semester
+          ) ||
+          resource.metadata.uploadedBy == request.auth.uid
+        );
+
+      // Upload a new note.
+      allow create: if signedIn() &&
+        allowedNoteUploader() &&
+        (
+          superAdmin() ||
+          (
+            department == me().department &&
+            semester == me().semester &&
+            request.resource.metadata.department == me().department &&
+            request.resource.metadata.semester == me().semester
+          )
+        ) &&
+        request.resource.metadata.noteId is string &&
+        request.resource.metadata.courseCode is string &&
+        request.resource.metadata.uploadedBy == request.auth.uid &&
+        request.resource.size > 0 &&
+        request.resource.size <= 50 * 1024 * 1024 &&
+        validNoteType();
+
+      // Only the original uploader can replace their file.
+      allow update: if signedIn() &&
+        allowedNoteUploader() &&
+        resource.metadata.uploadedBy == request.auth.uid &&
+        request.resource.metadata.uploadedBy == request.auth.uid &&
+        request.resource.metadata.noteId == resource.metadata.noteId &&
+        request.resource.metadata.department == resource.metadata.department &&
+        request.resource.metadata.semester == resource.metadata.semester &&
+        request.resource.metadata.courseCode == resource.metadata.courseCode &&
+        request.resource.size > 0 &&
+        request.resource.size <= 50 * 1024 * 1024 &&
+        validNoteType();
+
+      // Allows uploader to clean up an unused file
+      // if Firestore saving fails after Storage upload.
+      allow delete: if signedIn() &&
+        (
+          superAdmin() ||
+          resource.metadata.uploadedBy == request.auth.uid ||
+          (
+            programCoordinator() &&
+            resource.metadata.department == me().department
+          )
+        );
+    }
+
+
+    // =====================================================
+    // ASSIGNMENT SUBMISSIONS
+    // Path:
+    // submissions/{assignmentId}/{studentId}/{fileName}
+    // =====================================================
+
+    match /submissions/{assignmentId}/{studentId}/{fileName} {
+
+      function assignmentExists() {
+        return firestore.exists(
+          /databases/(default)/documents/assignments/$(assignmentId)
+        );
+      }
+
+      function assignmentDepartmentMatches() {
+        return assignmentExists() &&
+          firestore.get(
+            /databases/(default)/documents/assignments/$(assignmentId)
+          ).data.department == me().department &&
+          firestore.get(
+            /databases/(default)/documents/assignments/$(assignmentId)
+          ).data.semester == me().semester;
+      }
+
+      function validSubmissionMetadata() {
+        return request.resource.metadata.assignmentId == assignmentId &&
+          request.resource.metadata.studentId == studentId &&
+          request.resource.metadata.department == me().department;
+      }
+
+      // Student can read own submission.
+      // Faculty can read submissions in their department.
+      allow read: if signedIn() &&
+        (
+          superAdmin() ||
+          (
+            student() &&
+            me().studentId == studentId
+          ) ||
+          (
+            (teacher() || programCoordinator()) &&
+            resource.metadata.department == me().department
+          )
+        );
+
+      // Student uploads their own assignment.
+      allow create: if signedIn() &&
+        student() &&
+        me().studentId == studentId &&
+        assignmentDepartmentMatches() &&
+        validSubmissionMetadata() &&
+        request.resource.size > 0 &&
+        request.resource.size <= 25 * 1024 * 1024 &&
+        request.resource.contentType == 'application/octet-stream';
+
+      // Student can replace their own submission.
+      allow update: if signedIn() &&
+        student() &&
+        me().studentId == studentId &&
+        resource.metadata.studentId == studentId &&
+        assignmentDepartmentMatches() &&
+        validSubmissionMetadata() &&
+        request.resource.size > 0 &&
+        request.resource.size <= 25 * 1024 * 1024 &&
+        request.resource.contentType == 'application/octet-stream';
+
+      // Student cleanup after a failed Firestore save.
+      // Program Coordinator / Super Admin can also remove files.
+      allow delete: if signedIn() &&
+        (
+          superAdmin() ||
+          (
+            student() &&
+            me().studentId == studentId
+          ) ||
+          (
+            programCoordinator() &&
+            resource.metadata.department == me().department
+          )
+        );
+    }
+
+  }
+}

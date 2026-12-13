@@ -1,0 +1,41 @@
+
+name: campus_connect
+description: "Campus Connect - University Student, Faculty & Administrator Management App with Flutter & Firebase"
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  provider: ^6.1.2
+  intl: ^0.19.0
+
+  # Firebase
+  firebase_core: ^4.15.1
+  firebase_auth: ^6.7.1
+  cloud_firestore: ^6.10.1
+  firebase_messaging: ^16.7.1
+  firebase_analytics: ^12.6.1
+  firebase_crashlytics: ^5.4.1
+
+  # Other packages
+  file_picker: ^13.3.3
+  http: ^1.6.0
+  open_filex: ^5.0.0
+  path_provider: ^2.1.6
+  http_parser: ^4.1.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/
+    - assets/icons/

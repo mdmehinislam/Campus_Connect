@@ -1,0 +1,43 @@
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.buildDir = '../build'
+
+subprojects {
+    project.buildDir = "${rootProject.buildDir}/${project.name}"
+}
+
+subprojects {
+    project.evaluationDependsOn(':app')
+}
+
+// Keep Android library modules on Java 17.
+subprojects {
+    plugins.withId("com.android.library") {
+        afterEvaluate {
+            android {
+                compileOptions {
+                    sourceCompatibility JavaVersion.VERSION_17
+                    targetCompatibility JavaVersion.VERSION_17
+                }
+            }
+        }
+    }
+}
+
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}
+
+// Work around OOM (Metaspace) in lintVitalAnalyzeRelease on low-memory machines.
+subprojects {
+    tasks.configureEach { task ->
+        if (task.name ==~ /lintVital.*/) {
+            task.enabled = false
+        }
+    }
+}

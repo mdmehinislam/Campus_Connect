@@ -1,0 +1,1352 @@
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =====================================================
+    // COMMON HELPERS
+    // =====================================================
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function userExists(uid) {
+      return exists(userPath(uid));
+    }
+
+    function me() {
+      return get(userPath(request.auth.uid)).data;
+    }
+
+    function roleIs(role) {
+      return signedIn() &&
+        userExists(request.auth.uid) &&
+        me().role == role;
+    }
+
+    function superAdmin() {
+      return roleIs('Super Admin');
+    }
+
+    function programCoordinator() {
+      // Program Coordinator is the canonical role; retain legacy support during migration.
+      return roleIs('Program Coordinator') || roleIs('Department Admin');
+    }
+
+    function teacher() {
+      return roleIs('Teacher');
+    }
+
+    function cr() {
+      return signedIn() &&
+        userExists(request.auth.uid) &&
+        me().role in ['CR', 'Class Representative (CR)'];
+    }
+
+    function student() {
+      return roleIs('Student') || cr();
+    }
+
+    function faculty() {
+      return superAdmin() || programCoordinator() || teacher();
+    }
+
+    function canReadNotice(data) {
+      return signedIn() && 'audience' in data && (
+        (student() && data.audience in ['students_cr', 'students_cr_teachers', 'everyone']) ||
+        (teacher() && data.audience in ['students_cr_teachers', 'everyone', 'teachers_admins']) ||
+        ((programCoordinator() || superAdmin()) && data.audience in ['students_cr', 'students_cr_teachers', 'everyone', 'teachers_admins'])
+      ) && (
+        // Super Admin retains the existing cross-department read behavior.
+        // Everyone else is limited to their own department or the All scope.
+        superAdmin() ||
+        ('department' in data && (
+          data.department in ['All', 'all', 'ALL'] ||
+          sameDepartment(data.department)
+        ))
+      );
+    }
+
+    function isCseDepartment(dept) {
+      return dept in ['CSE', 'BSc in CSE', 'cse', 'bsc in cse'];
+    }
+
+    // Compares two department values without relying on the caller's profile.
+    function departmentsEquivalent(first, second) {
+      return first == second ||
+        (isCseDepartment(first) && isCseDepartment(second));
+    }
+
+    function sameDepartment(dept) {
+      return signedIn() && (
+        superAdmin() ||
+        me().department == dept ||
+        (isCseDepartment(me().department) && isCseDepartment(dept))
+      );
+    }
+
+    function approvedCourseEnrollment(courseId) {
+      let enrollmentPath = /databases/$(database)/documents/courseEnrollments/$(courseId + '_' + request.auth.uid);
+      return signedIn() &&
+        courseId is string &&
+        exists(enrollmentPath) &&
+        get(enrollmentPath).data.studentUid == request.auth.uid &&
+        get(enrollmentPath).data.status == 'approved' &&
+        sameDepartment(get(enrollmentPath).data.department) &&
+        get(enrollmentPath).data.semester == me().semester;
+    }
+
+    function canManageDepartment(dept) {
+      return superAdmin() ||
+        (programCoordinator() && sameDepartment(dept));
+    }
+
+    function studentOwns(studentId) {
+      return signedIn() &&
+        me().studentId == studentId;
+    }
+
+    function noteUploader(data) {
+      return signedIn() &&
+        data.uploaderId == request.auth.uid &&
+        (
+          superAdmin() ||
+          (programCoordinator() && sameDepartment(data.department)) ||
+          (
+            teacher() &&
+            data.courseId is string &&
+            data.courseId.size() > 0 &&
+            data.teacherUid == request.auth.uid &&
+            exists(/databases/$(database)/documents/courses/$(data.courseId)) &&
+            get(/databases/$(database)/documents/courses/$(data.courseId)).data.teacherUid == request.auth.uid &&
+            get(/databases/$(database)/documents/courses/$(data.courseId)).data.department == data.department &&
+            get(/databases/$(database)/documents/courses/$(data.courseId)).data.semester == data.semester
+          ) ||
+          (
+            cr() &&
+            sameDepartment(data.department) &&
+            data.semester == me().semester
+          )
+        );
+    }
+
+
+    // =====================================================
+    // USERS
+    // =====================================================
+
+
+
+match /users/{uid} {
+  // Student self-registration OR authorized admin account creation.
+  allow create: if signedIn() && (
+    // A user can create only their own Student profile.
+    (
+      request.auth.uid == uid &&
+      request.resource.data.keys().hasAll([
+        'studentId', 'name', 'email', 'role', 'department', 'semester',
+        'institution', 'coursesCount', 'notesCount', 'eventsCount',
+        'cgpa', 'photoUrl'
+      ]) &&
+      request.resource.data.keys().hasOnly([
+        'studentId', 'name', 'email', 'role', 'department', 'semester',
+        'institution', 'coursesCount', 'notesCount', 'eventsCount',
+        'cgpa', 'photoUrl'
+      ]) &&
+      request.resource.data.role == 'Student' &&
+      request.resource.data.email == request.auth.token.email &&
+      request.resource.data.studentId is string &&
+      request.resource.data.studentId.size() > 0 &&
+      request.resource.data.name is string &&
+      request.resource.data.name.size() > 0 &&
+      request.resource.data.department is string &&
+      request.resource.data.semester is string &&
+      request.resource.data.institution is string &&
+      request.resource.data.coursesCount is int &&
+      request.resource.data.notesCount is int &&
+      request.resource.data.eventsCount is int &&
+      request.resource.data.cgpa is number &&
+      (
+        request.resource.data.photoUrl == null ||
+        request.resource.data.photoUrl is string
+      )
+    )
+    ||
+    // Admin creates another account.
+    (
+      request.auth.uid != uid &&
+      request.resource.data.createdBy == request.auth.uid &&
+
+      request.resource.data.keys().hasAll([
+        'studentId',
+        'name',
+        'email',
+        'role',
+        'department',
+        'semester',
+        'institution',
+        'coursesCount',
+        'notesCount',
+        'eventsCount',
+        'cgpa',
+        'photoUrl',
+        'createdAt',
+        'createdBy'
+      ]) &&
+
+      request.resource.data.keys().hasOnly([
+        'studentId',
+        'name',
+        'email',
+        'role',
+        'department',
+        'semester',
+        'institution',
+        'coursesCount',
+        'notesCount',
+        'eventsCount',
+        'cgpa',
+        'photoUrl',
+        'createdAt',
+        'createdBy'
+      ]) &&
+
+      request.resource.data.name is string &&
+      request.resource.data.email is string &&
+      request.resource.data.studentId is string &&
+      request.resource.data.department is string &&
+      request.resource.data.semester is string &&
+      request.resource.data.institution is string &&
+      request.resource.data.coursesCount is int &&
+      request.resource.data.notesCount is int &&
+      request.resource.data.eventsCount is int &&
+      request.resource.data.cgpa is number &&
+      request.resource.data.createdAt is timestamp &&
+      (
+        request.resource.data.photoUrl == null ||
+        request.resource.data.photoUrl is string
+      ) &&
+
+      request.resource.data.role in [
+        'Student',
+        'Class Representative (CR)',
+        'Teacher',
+        'Program Coordinator'
+      ] &&
+
+      (
+        // Super Admin can create all allowed roles in any department.
+        superAdmin()
+
+        ||
+
+        // Program Coordinator can create only Student, CR and Teacher
+        // inside their own department.
+        (
+          programCoordinator() &&
+          sameDepartment(request.resource.data.department) &&
+          request.resource.data.role in [
+            'Student',
+            'Class Representative (CR)',
+            'Teacher'
+          ]
+        )
+      )
+    )
+  );
+
+
+  // Read own profile, or authorized directory records.
+  allow read: if signedIn() && (
+    request.auth.uid == uid ||
+    superAdmin() ||
+    (
+      (programCoordinator() || teacher()) &&
+      sameDepartment(resource.data.department)
+    )
+  );
+
+  // Update own permitted profile fields.
+  allow update: if signedIn() && (
+    (
+      request.auth.uid == uid &&
+      request.resource.data.role == resource.data.role &&
+      request.resource.data.department == resource.data.department &&
+      request.resource.data.semester == resource.data.semester &&
+      request.resource.data.diff(resource.data)
+        .affectedKeys()
+        .hasOnly([
+          'name',
+          'displayName',
+          'photoUrl',
+          'phone',
+          'fcmTokens',
+          'lastSeen',
+          'updatedAt'
+        ])
+    )
+
+    ||
+
+    // Super Admin can transfer Student/CR between departments.
+    (
+      superAdmin() &&
+      resource.data.role in [
+        'Student',
+        'Class Representative (CR)',
+        'CR'
+      ] &&
+      request.resource.data.diff(resource.data)
+        .affectedKeys()
+        .hasOnly([
+          'department',
+          'semester',
+          'transferredBy',
+          'transferredAt'
+        ]) &&
+      request.resource.data.department is string &&
+      request.resource.data.semester is string &&
+      request.resource.data.transferredBy == request.auth.uid
+    )
+
+    ||
+
+    // One-time Super Admin migration: rename legacy Department Admin profiles.
+    (
+      superAdmin() &&
+      resource.data.role == 'Department Admin' &&
+      request.resource.data.role == 'Program Coordinator' &&
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role'])
+    )
+  );
+
+  // Only Super Admin can delete user profiles.
+  allow delete: if superAdmin();
+}
+
+
+
+
+    // =====================================================
+    // =====================================================
+    // PUBLIC PROFILES — Community post/comment live avatars
+    // =====================================================
+    match /publicProfiles/{uid} {
+      allow read: if signedIn();
+
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && exists(/databases/$(database)/documents/users/$(uid))
+        && request.resource.data.keys().hasAll([
+          'name',
+          'role',
+          'department',
+          'photoUrl'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'name',
+          'role',
+          'department',
+          'photoUrl'
+        ])
+        && request.resource.data.name
+          == get(/databases/$(database)/documents/users/$(uid)).data.name
+        && request.resource.data.role
+          == get(/databases/$(database)/documents/users/$(uid)).data.role
+        && request.resource.data.department
+          == get(/databases/$(database)/documents/users/$(uid)).data.department
+        && request.resource.data.photoUrl
+          == get(/databases/$(database)/documents/users/$(uid)).data.photoUrl;
+
+      allow delete: if false;
+    }
+    // DEPARTMENTS
+    // =====================================================
+
+    match /departments/{id} {
+      allow read: if signedIn();
+      allow create, update, delete: if superAdmin();
+    }
+
+
+    // =====================================================
+    // COURSES
+    // =====================================================
+
+
+
+match /courses/{id} {
+
+  allow read: if signedIn();
+
+  allow create: if signedIn() &&
+    canManageDepartment(request.resource.data.department);
+
+  allow update: if signedIn() && (
+    (
+      canManageDepartment(resource.data.department) &&
+      request.resource.data.department == resource.data.department &&
+      (
+        !('teacherUid' in resource.data) ||
+        resource.data.teacherUid == '' ||
+        request.resource.data.teacherUid == resource.data.teacherUid
+      )
+    ) ||
+    (
+      teacher() &&
+      sameDepartment(resource.data.department) &&
+      request.resource.data.department == resource.data.department &&
+      (
+        !('teacherUid' in resource.data) ||
+        resource.data.teacherUid == '' ||
+        resource.data.teacherUid == request.auth.uid
+      ) &&
+      request.resource.data.teacherUid == request.auth.uid &&
+      request.resource.data.diff(resource.data)
+        .affectedKeys()
+        .hasOnly(['teacherUid', 'teacher'])
+    )
+  );
+
+  allow delete: if superAdmin();
+}
+
+
+
+
+
+    // =====================================================
+    // COURSE ENROLLMENTS
+    // =====================================================
+
+    match /courseEnrollments/{id} {
+
+      // Check whether the requested course exists.
+      function courseExists(courseId) {
+        return exists(
+          /databases/$(database)/documents/courses/$(courseId)
+        );
+      }
+
+      // Treat CSE and BSc in CSE as the same department.
+      function sameCourseDepartment(
+        courseDepartment,
+        studentDepartment
+      ) {
+        return (
+          (
+            courseDepartment == 'CSE' ||
+            courseDepartment == 'BSc in CSE'
+          ) &&
+          (
+            studentDepartment == 'CSE' ||
+            studentDepartment == 'BSc in CSE'
+          )
+        ) ||
+        courseDepartment == studentDepartment;
+      }
+
+      // Only the Teacher assigned to this course can access its roster.
+      function assignedTeacher(courseId) {
+        return teacher() &&
+          courseExists(courseId) &&
+          get(
+            /databases/$(database)/documents/courses/$(courseId)
+          ).data.teacherUid == request.auth.uid;
+      }
+
+      // Only Super Admin or the relevant Program Coordinator can review.
+      function canReviewEnrollment(dept) {
+        return superAdmin() ||
+          (
+            programCoordinator() &&
+            sameDepartment(dept)
+          );
+      }
+
+      // Students/CRs can check their own enrollment document,
+      // even before the document has been created.
+      allow get: if signedIn() &&
+        student() &&
+        id.matches('.*_' + request.auth.uid);
+
+      // Read own requests, department requests,
+      // or assigned-course requests.
+      allow read: if signedIn() && (
+        superAdmin() ||
+
+       (
+  programCoordinator() &&
+  resource.data.department == me().department
+) ||
+
+        assignedTeacher(resource.data.courseId) ||
+
+        resource.data.studentUid == request.auth.uid
+      );
+
+      // Student/CR can create a request only for their
+      // own department and semester.
+      allow create: if signedIn() &&
+        student() &&
+
+        request.resource.data.keys().hasAll([
+          'courseId',
+          'courseCode',
+          'courseTitle',
+          'studentUid',
+          'studentId',
+          'studentName',
+          'department',
+          'semester',
+          'status',
+          'reviewedBy',
+          'requestedAt',
+          'reviewedAt'
+        ]) &&
+
+        request.resource.data.keys().hasOnly([
+          'courseId',
+          'courseCode',
+          'courseTitle',
+          'studentUid',
+          'studentId',
+          'studentName',
+          'department',
+          'semester',
+          'status',
+          'reviewedBy',
+          'requestedAt',
+          'reviewedAt',
+          'photoUrl'
+        ]) &&
+
+        // A student may copy only their own current R2 photo path.
+        (
+          request.resource.data.photoUrl == null ||
+          (
+            request.resource.data.photoUrl is string &&
+            request.resource.data.photoUrl == me().photoUrl
+          )
+        ) &&
+
+        // Deterministic ID prevents duplicate requests.
+        id == request.resource.data.courseId +
+          '_' + request.auth.uid &&
+
+        request.resource.data.studentUid == request.auth.uid &&
+        request.resource.data.studentId == me().studentId &&
+        request.resource.data.studentName == me().name &&
+        sameDepartment(request.resource.data.department) &&
+        request.resource.data.semester == me().semester &&
+
+        request.resource.data.courseId is string &&
+        request.resource.data.courseCode is string &&
+        request.resource.data.courseTitle is string &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.reviewedBy == '' &&
+        request.resource.data.requestedAt is timestamp &&
+        request.resource.data.reviewedAt == null &&
+
+        // Verify course exists.
+        courseExists(request.resource.data.courseId) &&
+
+        // Verify course department.
+        sameCourseDepartment(
+          get(
+            /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+          ).data.department,
+          me().department
+        ) &&
+
+        // Semester must match exactly.
+        get(
+          /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+        ).data.semester == me().semester &&
+
+        // Course code and title must match.
+        get(
+          /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+        ).data.code == request.resource.data.courseCode &&
+
+        get(
+          /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+        ).data.title == request.resource.data.courseTitle;
+
+      // Admin can review a pending request exactly once.
+      allow update: if signedIn() &&
+        canReviewEnrollment(resource.data.department) &&
+        resource.data.status == 'pending' &&
+        request.resource.data.status in ['approved', 'rejected'] &&
+        request.resource.data.reviewedBy == request.auth.uid &&
+        request.resource.data.reviewedAt is timestamp &&
+        request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'status',
+            'reviewedBy',
+            'reviewedAt'
+          ]);
+
+      // Keep enrollment history; do not allow deletion.
+      allow delete: if false;
+    }
+
+
+    // =====================================================
+    // CLASSES
+    // =====================================================
+
+    match /classes/{id} {
+
+      allow read: if signedIn();
+
+      allow create: if signedIn() &&
+        (
+          canManageDepartment(request.resource.data.department) ||
+          (
+            teacher() &&
+            sameDepartment(request.resource.data.department)
+          )
+        );
+
+      allow update: if signedIn() &&
+        (
+          canManageDepartment(resource.data.department) ||
+          (
+            teacher() &&
+            sameDepartment(resource.data.department)
+          )
+        ) &&
+        request.resource.data.department == resource.data.department;
+
+      allow delete: if signedIn() &&
+        (
+          canManageDepartment(resource.data.department) ||
+          (
+            teacher() &&
+            sameDepartment(resource.data.department)
+          )
+        );
+    }
+
+
+    // =====================================================
+    // ROUTINES
+    // =====================================================
+
+
+
+match /routines/{id} {
+
+  allow read: if signedIn();
+
+  // The routine must describe the course's own cohort. This prevents a CR (or
+  // any manager) from scheduling another department/semester course while
+  // labelling the routine as their own.
+  function courseIsAssignedToRoutine() {
+    return request.resource.data.courseId is string &&
+      existsAfter(
+        /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+      ) &&
+      getAfter(
+        /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+      ).data.teacherUid == request.resource.data.teacherUid &&
+      departmentsEquivalent(
+        getAfter(
+          /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+        ).data.department,
+        request.resource.data.department
+      ) &&
+      getAfter(
+        /databases/$(database)/documents/courses/$(request.resource.data.courseId)
+      ).data.semester == request.resource.data.semester;
+  }
+
+  // CR/Coordinator/Admin may manage routines only for their own department.
+  // CR is additionally limited to their own semester (UI + client checks
+  // enforce the same). Course-teacher binding is validated server-side.
+  allow create: if signedIn() &&
+    courseIsAssignedToRoutine() &&
+    (
+      canManageDepartment(request.resource.data.department) ||
+      (
+        teacher() &&
+        sameDepartment(request.resource.data.department) &&
+        request.resource.data.teacherUid == request.auth.uid
+      ) ||
+      (
+        cr() &&
+        sameDepartment(request.resource.data.department) &&
+        request.resource.data.semester == me().semester
+      )
+    );
+
+  allow update: if signedIn() &&
+    courseIsAssignedToRoutine() &&
+    (
+      canManageDepartment(resource.data.department) ||
+      (
+        teacher() &&
+        resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.teacherUid == request.auth.uid &&
+        sameDepartment(resource.data.department)
+      ) ||
+      (
+        cr() &&
+        sameDepartment(resource.data.department) &&
+        resource.data.semester == me().semester &&
+        request.resource.data.semester == me().semester
+      )
+    ) &&
+    request.resource.data.department == resource.data.department;
+
+  allow delete: if signedIn() &&
+    (
+      canManageDepartment(resource.data.department) ||
+      (
+        teacher() &&
+        resource.data.teacherUid == request.auth.uid &&
+        sameDepartment(resource.data.department)
+      ) ||
+      (
+        cr() &&
+        sameDepartment(resource.data.department) &&
+        resource.data.semester == me().semester
+      )
+    );
+}
+
+
+
+
+    // =====================================================
+    // ATTENDANCE
+    // =====================================================
+
+    match /attendance/{id} {
+      function attendanceCourseExists(courseId) {
+        return courseId is string &&
+          exists(/databases/$(database)/documents/courses/$(courseId));
+      }
+
+      function teacherOwnsAttendanceCourse(courseId) {
+        return courseId is string &&
+          exists(/databases/$(database)/documents/courses/$(courseId)) &&
+          get(/databases/$(database)/documents/courses/$(courseId)).data.teacherUid == request.auth.uid;
+      }
+
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (
+          programCoordinator() &&
+          sameDepartment(resource.data.department)
+        ) ||
+        (
+          teacher() &&
+          teacherOwnsAttendanceCourse(resource.data.courseId)
+        ) ||
+        studentOwns(resource.data.studentId)
+      );
+
+      allow create: if signedIn() &&
+        attendanceCourseExists(request.resource.data.courseId) &&
+        get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.department == request.resource.data.department &&
+        get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.semester == request.resource.data.semester &&
+        get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.code == request.resource.data.courseCode &&
+        (
+          (
+            teacher() &&
+            get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.teacherUid == request.auth.uid
+          ) ||
+          (programCoordinator() && sameDepartment(request.resource.data.department)) ||
+          superAdmin()
+        );
+
+      allow update: if signedIn() &&
+        attendanceCourseExists(resource.data.courseId) &&
+        request.resource.data.courseId == resource.data.courseId &&
+        request.resource.data.department == resource.data.department &&
+        get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.department == request.resource.data.department &&
+        get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.semester == request.resource.data.semester &&
+        get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.code == request.resource.data.courseCode &&
+        (
+          (
+            teacher() &&
+            get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.teacherUid == request.auth.uid
+          ) ||
+          (programCoordinator() && sameDepartment(resource.data.department)) ||
+          superAdmin()
+        );
+
+      allow delete: if superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department));
+    }
+
+
+    // =====================================================
+    // ASSIGNMENTS
+    // =====================================================
+
+    match /assignments/{id} {
+      allow read: if signedIn() && (
+        (teacher() && resource.data.teacherUid == request.auth.uid) ||
+        (student() && approvedCourseEnrollment(resource.data.courseId))
+      );
+
+      allow create: if signedIn() &&
+        teacher() &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.courseId is string &&
+        request.resource.data.courseCode is string &&
+        request.resource.data.semester is string &&
+        request.resource.data.maxMarks is number &&
+        request.resource.data.maxMarks > 0 &&
+        request.resource.data.maxMarks <= 1000 &&
+        request.resource.data.dueAt is timestamp &&
+        exists(/databases/$(database)/documents/courses/$(request.resource.data.courseId)) &&
+        get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.department == request.resource.data.department &&
+        get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.semester == request.resource.data.semester &&
+        get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.code == request.resource.data.courseCode &&
+        request.resource.data.teacherUid == get(/databases/$(database)/documents/courses/$(request.resource.data.courseId)).data.teacherUid &&
+        request.resource.data.teacherUid == request.auth.uid &&
+        sameDepartment(request.resource.data.department);
+
+      allow update: if signedIn() &&
+        teacher() &&
+        resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.teacherUid == request.auth.uid &&
+        sameDepartment(request.resource.data.department) &&
+        exists(/databases/$(database)/documents/courses/$(resource.data.courseId)) &&
+        get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.teacherUid == request.auth.uid &&
+        request.resource.data.department == resource.data.department &&
+        request.resource.data.courseId == resource.data.courseId &&
+        request.resource.data.courseCode == resource.data.courseCode &&
+        request.resource.data.semester == resource.data.semester &&
+        request.resource.data.teacherUid == resource.data.teacherUid &&
+        request.resource.data.createdBy == resource.data.createdBy;
+
+      allow delete: if signedIn() &&
+        teacher() &&
+        resource.data.teacherUid == request.auth.uid &&
+        sameDepartment(resource.data.department);
+    }
+
+
+    // =====================================================
+    // ASSIGNMENT SUBMISSIONS
+    // =====================================================
+
+    match /submissions/{id} {
+      function parentAssignment() {
+        return get(
+          /databases/$(database)/documents/assignments/$(resource.data.assignmentId)
+        ).data;
+      }
+            // Allow students to check their own deterministic submission document,
+      // including before the first submission exists.
+      allow get: if signedIn() &&
+        student() &&
+        id.matches('.*_' + request.auth.uid);
+
+      allow read: if signedIn() && (
+        (
+          teacher() &&
+          parentAssignment().teacherUid == request.auth.uid &&
+          sameDepartment(parentAssignment().department)
+        ) ||
+        resource.data.userId == request.auth.uid ||
+        studentOwns(resource.data.studentId)
+      );
+
+      allow create: if signedIn() &&
+        student() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.studentId == me().studentId &&
+        sameDepartment(request.resource.data.department) &&
+        request.resource.data.semester == me().semester &&
+        request.resource.data.status == 'submitted' &&
+        request.resource.data.assignmentId is string &&
+        id == request.resource.data.assignmentId + '_' + request.auth.uid &&
+        exists(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)) &&
+        request.resource.data.courseId == get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.courseId &&
+        request.resource.data.courseCode == get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.courseCode &&
+        sameDepartment(get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.department) &&
+        request.resource.data.department == get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.department &&
+        get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.semester == me().semester &&
+        get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.dueAt > request.time &&
+        approvedCourseEnrollment(
+          get(/databases/$(database)/documents/assignments/$(request.resource.data.assignmentId)).data.courseId
+        );
+
+      allow update: if signedIn() && (
+        (
+          resource.data.userId == request.auth.uid &&
+          resource.data.status != 'graded' &&
+          parentAssignment().dueAt > request.time &&
+          request.resource.data.userId == resource.data.userId &&
+          request.resource.data.studentId == resource.data.studentId &&
+          request.resource.data.assignmentId == resource.data.assignmentId &&
+          request.resource.data.courseId == resource.data.courseId &&
+          request.resource.data.department == resource.data.department &&
+          request.resource.data.semester == resource.data.semester &&
+          request.resource.data.fileName is string &&
+          request.resource.data.storagePath is string &&
+          request.resource.data.status == 'submitted' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'fileUrl', 'storagePath', 'fileName', 'fileType', 'fileSize',
+            'description', 'submittedAt', 'status', 'r2ObjectKey', 'studentUid'
+          ])
+        ) ||
+        (
+          teacher() &&
+          parentAssignment().teacherUid == request.auth.uid &&
+          sameDepartment(parentAssignment().department) &&
+          exists(/databases/$(database)/documents/courses/$(parentAssignment().courseId)) &&
+          get(/databases/$(database)/documents/courses/$(parentAssignment().courseId)).data.teacherUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'marks', 'feedback', 'gradedBy', 'gradedAt', 'status'
+          ]) &&
+          request.resource.data.marks is number &&
+          request.resource.data.marks >= 0 &&
+          request.resource.data.marks <= parentAssignment().maxMarks &&
+          request.resource.data.feedback is string &&
+          request.resource.data.feedback.size() <= 2000 &&
+          request.resource.data.gradedBy == request.auth.uid &&
+          request.resource.data.gradedAt is timestamp &&
+          request.resource.data.status == 'graded'
+        )
+      );
+
+      allow delete: if superAdmin();
+    }
+
+
+    // =====================================================
+    // TEACHER OFFICE HOURS
+    // =====================================================
+
+    match /officeHours/{teacherUid} {
+      // Students see schedules from their own department; the UI further
+      // filters these to teachers of courses they are approved to take.
+      allow read: if signedIn() &&
+        (superAdmin() || sameDepartment(resource.data.department));
+
+      allow create: if signedIn() &&
+        teacher() &&
+        teacherUid == request.auth.uid &&
+        request.resource.data.teacherUid == request.auth.uid &&
+        sameDepartment(request.resource.data.department) &&
+        request.resource.data.days is string &&
+        request.resource.data.time is string &&
+        request.resource.data.room is string &&
+        request.resource.data.isAvailable is bool &&
+        request.resource.data.courseIds is list;
+
+      allow update: if signedIn() &&
+        teacher() &&
+        teacherUid == request.auth.uid &&
+        resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.teacherUid == request.auth.uid &&
+        request.resource.data.department == resource.data.department &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'teacherName', 'days', 'time', 'room', 'isAvailable',
+          'courseIds', 'updatedAt'
+        ]) &&
+        request.resource.data.isAvailable is bool &&
+        request.resource.data.courseIds is list;
+
+      allow delete: if superAdmin();
+    }
+
+
+    // =====================================================
+    // RESULTS
+    // =====================================================
+
+    // Grade data is written only by the authenticated Cloudflare Worker
+    // using the server service account. Clients have read-only access.
+    match /assessments/{id} {
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        (teacher() && resource.data.teacherUid == request.auth.uid) ||
+        (
+          student() &&
+          resource.data.courseId is string &&
+          approvedCourseEnrollment(resource.data.courseId) &&
+          resource.data.status == 'active'
+        )
+      );
+      allow create, update, delete: if false;
+    }
+
+    match /assessmentMarks/{id} {
+      // Draft, submitted and admin-pending marks are not student-readable.
+      // Students read only the published projection below.
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        (teacher() && resource.data.teacherUid == request.auth.uid)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // Component lifecycle records are written only by the Worker.
+    match /gradeComponents/{id} {
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        (teacher() && resource.data.teacherUid == request.auth.uid)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // Read-only published component projection. Students can only ever see
+    // marks that an administrator has published.
+    match /publishedComponentMarks/{id} {
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        (
+          teacher() &&
+          resource.data.courseId is string &&
+          exists(/databases/$(database)/documents/courses/$(resource.data.courseId)) &&
+          get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.teacherUid == request.auth.uid
+        ) ||
+        (
+          studentOwns(resource.data.studentId) &&
+          resource.data.status == 'published'
+        )
+      );
+      allow create, update, delete: if false;
+    }
+
+    match /results/{id} {
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        (
+          teacher() &&
+          resource.data.courseId is string &&
+          exists(/databases/$(database)/documents/courses/$(resource.data.courseId)) &&
+          get(/databases/$(database)/documents/courses/$(resource.data.courseId)).data.teacherUid == request.auth.uid
+        ) ||
+        (studentOwns(resource.data.studentId) && resource.data.status == 'published')
+      );
+      allow create, update, delete: if false;
+    }
+
+
+    // =====================================================
+    // NOTIFICATIONS
+    // =====================================================
+
+    match /notifications/{id} {
+
+      allow list: if canReadNotice(resource.data);
+      allow get: if canReadNotice(resource.data);
+
+      allow create: if signedIn() && request.resource.data.creatorUid == request.auth.uid && (
+        (cr() && request.resource.data.creatorRole == 'CR' && request.resource.data.audience == 'students_cr' && request.resource.data.category == 'Academic') ||
+        (teacher() && request.resource.data.creatorRole == 'Teacher' && request.resource.data.audience == 'students_cr_teachers') ||
+        (programCoordinator() && request.resource.data.creatorRole == 'Program Coordinator' && request.resource.data.audience in ['everyone', 'teachers_admins']) ||
+        (superAdmin() && request.resource.data.creatorRole == 'Super Admin' && request.resource.data.audience in ['everyone', 'teachers_admins'])
+      ) && (
+        request.resource.data.department == 'All' ? superAdmin() : sameDepartment(request.resource.data.department)
+      );
+
+      // Only the creator or a Super Admin may edit or delete a notice.
+      allow update, delete: if signedIn() &&
+        (
+          superAdmin() ||
+          (
+            'creatorUid' in resource.data &&
+            resource.data.creatorUid == request.auth.uid
+          )
+        );
+    }
+
+
+    // =====================================================
+    // USER NOTIFICATIONS (idempotent in-app inbox)
+    // =====================================================
+
+    match /userNotifications/{id} {
+      allow read: if signedIn() &&
+        resource.data.recipientUid == request.auth.uid;
+
+      // Any signed-in user can create an idempotent notification for another
+      // user (for example, a student notifying the teacher about a
+      // submission). The deterministic document ID prevents duplicates.
+      allow create, update: if signedIn() &&
+        request.resource.data.recipientUid is string &&
+        request.resource.data.recipientUid.size() > 0 &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.body is string &&
+        request.resource.data.isRead is bool;
+
+      allow delete: if signedIn() &&
+        resource.data.recipientUid == request.auth.uid;
+    }
+
+
+    // =====================================================
+    // NOTICES
+    // =====================================================
+
+    match /notices/{id} {
+
+      allow list: if canReadNotice(resource.data);
+      allow get: if canReadNotice(resource.data);
+
+      allow create: if signedIn() && request.resource.data.creatorUid == request.auth.uid && (
+        (cr() && request.resource.data.creatorRole == 'CR' && request.resource.data.audience == 'students_cr' && request.resource.data.category == 'Academic') ||
+        (teacher() && request.resource.data.creatorRole == 'Teacher' && request.resource.data.audience == 'students_cr_teachers') ||
+        (programCoordinator() && request.resource.data.creatorRole == 'Program Coordinator' && request.resource.data.audience in ['everyone', 'teachers_admins']) ||
+        (superAdmin() && request.resource.data.creatorRole == 'Super Admin' && request.resource.data.audience in ['everyone', 'teachers_admins'])
+      ) && (
+        request.resource.data.department == 'All' ? superAdmin() : sameDepartment(request.resource.data.department)
+      );
+
+      allow update, delete: if signedIn() &&
+        (
+          superAdmin() ||
+          (
+            'creatorUid' in resource.data &&
+            resource.data.creatorUid == request.auth.uid
+          )
+        );
+    }
+
+
+    // =====================================================
+    // NOTES
+    // =====================================================
+
+    match /notes/{id} {
+      allow read: if signedIn() && (
+        superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        (teacher() && resource.data.teacherUid == request.auth.uid) ||
+        (
+          student() &&
+          sameDepartment(resource.data.department) &&
+          resource.data.semester == me().semester
+        )
+      );
+
+      allow create: if noteUploader(request.resource.data) &&
+        request.resource.data.downloadCount == 0 &&
+        request.resource.data.fileUrl is string &&
+        request.resource.data.storagePath is string &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0;
+
+      allow update: if signedIn() && (
+        (
+          resource.data.uploaderId == request.auth.uid &&
+          noteUploader(resource.data) &&
+          request.resource.data.uploaderId == resource.data.uploaderId &&
+          request.resource.data.department == resource.data.department &&
+          request.resource.data.semester == resource.data.semester &&
+          request.resource.data.courseId == resource.data.courseId &&
+          request.resource.data.teacherUid == resource.data.teacherUid &&
+          request.resource.data.fileUrl == resource.data.fileUrl &&
+          request.resource.data.storagePath == resource.data.storagePath &&
+          request.resource.data.downloadCount == resource.data.downloadCount &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'title', 'description', 'courseCode', 'courseTitle'
+          ])
+        ) ||
+        (
+          (
+            superAdmin() ||
+            (programCoordinator() && sameDepartment(resource.data.department)) ||
+            (teacher() && resource.data.teacherUid == request.auth.uid) ||
+            (
+              student() &&
+              sameDepartment(resource.data.department) &&
+              resource.data.semester == me().semester
+            )
+          ) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'downloadCount'
+          ]) &&
+          request.resource.data.downloadCount == resource.data.downloadCount + 1
+        )
+      );
+
+      allow delete: if superAdmin() ||
+        (programCoordinator() && sameDepartment(resource.data.department)) ||
+        resource.data.uploaderId == request.auth.uid;
+    }
+
+
+    // =====================================================
+    // COMMUNITY POSTS
+    // =====================================================
+
+    match /community/{postId} {
+
+      allow read: if signedIn() &&
+        (
+          resource.data.postType == 'general' ||
+          sameDepartment(resource.data.department)
+        );
+
+      allow create: if signedIn() &&
+        request.resource.data.authorId == request.auth.uid &&
+        sameDepartment(request.resource.data.department) &&
+        request.resource.data.isPinned == false &&
+        (
+          request.resource.data.postType == 'general' ||
+          (
+            (faculty() || cr()) &&
+            request.resource.data.postType == 'announcement'
+          )
+        );
+
+      allow update: if signedIn() &&
+        (
+          superAdmin() ||
+
+          // Owner edits content and tags only.
+          (
+            resource.data.authorId == request.auth.uid &&
+            request.resource.data.authorId == resource.data.authorId &&
+            request.resource.data.department == resource.data.department &&
+            request.resource.data.isPinned == resource.data.isPinned &&
+            request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly([
+                'content',
+                'tags',
+                'updatedAt'
+              ])
+          ) ||
+
+          // Like/unlike: only the signed-in user's own UID
+          // may be added or removed.
+          (
+            request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly(['likedBy']) &&
+            resource.data.likedBy is list &&
+            request.resource.data.likedBy is list &&
+            (
+              (
+                !resource.data.likedBy.hasAny([request.auth.uid]) &&
+                request.resource.data.likedBy.hasAny([request.auth.uid]) &&
+                request.resource.data.likedBy.hasAll(resource.data.likedBy) &&
+                request.resource.data.likedBy.size() ==
+                  resource.data.likedBy.size() + 1
+              ) ||
+              (
+                resource.data.likedBy.hasAny([request.auth.uid]) &&
+                !request.resource.data.likedBy.hasAny([request.auth.uid]) &&
+                resource.data.likedBy.hasAll(request.resource.data.likedBy) &&
+                request.resource.data.likedBy.size() ==
+                  resource.data.likedBy.size() - 1
+              )
+            )
+          ) ||
+
+          // Comment counter increment.
+          (
+            request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly(['commentsCount']) &&
+            request.resource.data.commentsCount ==
+              resource.data.commentsCount + 1
+          ) ||
+
+          // Program Coordinator can manage department posts.
+          (
+            programCoordinator() &&
+            sameDepartment(resource.data.department) &&
+            request.resource.data.department == resource.data.department
+          )
+        );
+
+      allow delete: if signedIn() &&
+        (
+          superAdmin() ||
+          resource.data.authorId == request.auth.uid ||
+          (
+            programCoordinator() &&
+            sameDepartment(resource.data.department)
+          )
+        );
+
+
+      // ===================================================
+      // COMMUNITY COMMENTS
+      // ===================================================
+
+      match /comments/{commentId} {
+
+        allow read: if signedIn();
+
+        allow create: if signedIn() &&
+          request.resource.data.authorId == request.auth.uid &&
+          request.resource.data.content is string &&
+          request.resource.data.content.size() > 0 &&
+          request.resource.data.content.size() <= 2000;
+
+        allow update, delete: if signedIn() &&
+          (
+            superAdmin() ||
+            resource.data.authorId == request.auth.uid
+          );
+      }
+    }
+
+
+    // =====================================================
+    // AUDIT LOGS
+    // =====================================================
+
+    match /auditLogs/{id} {
+
+      allow read: if superAdmin() ||
+        (
+          programCoordinator() &&
+          sameDepartment(resource.data.department)
+        );
+
+      allow create: if signedIn() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        (
+          (
+            superAdmin() &&
+            request.resource.data.action == 'TRANSFER_STUDENT' &&
+            request.resource.data.targetStudentId is string &&
+            request.resource.data.newDepartment is string &&
+            request.resource.data.newSemester is string
+          ) ||
+
+          (
+            faculty() &&
+            request.resource.data.action == 'PUBLISH_RESULT' &&
+            (
+              superAdmin() ||
+              sameDepartment(request.resource.data.department)
+            ) &&
+            request.resource.data.studentId is string &&
+            request.resource.data.courseCode is string
+          )
+        );
+
+      allow update, delete: if false;
+    }
+
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "campus-connect-firestore-rules-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Firestore Emulator security tests for Campus Connect",
+  "scripts": {
+    "test": "firebase emulators:exec --config ../../firebase.json --only firestore \"node --test attendance_notice_rules.test.cjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.5.0"
+  }
+}

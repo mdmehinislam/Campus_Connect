@@ -1,0 +1,140 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.buildlog/
+.history
+.svn/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+/build/
+
+# Android related
+**/android/.gradle
+**/android/captures/
+**/android/local.properties
+**/android/**/GeneratedPluginRegistrant.java
+
+# Firebase secrets
+google-services.json
+GoogleService-Info.plist
+firebase_options.dart
+
+# Flutter / Android generated files
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+android/local.properties
+android/.gradle/
+android/.kotlin/
+
+# Firebase private configuration and credentials
+android/app/google-services.json
+ios/Runner/GoogleService-Info.plist
+lib/firebase_options.dart
+.firebaserc
+service-account*.json
+*serviceAccount*.json
+key.properties
+*.jks
+*.keystore
+
+# Node dependencies and local environment
+functions/node_modules/
+node_modules/
+.env
+
+# Cloudflare Worker local secrets
+cloudflare/grade-worker/.dev.vars
+cloudflare/grade-worker/.wrangler/
+cloudflare/grade-worker/service-account*.json
+cloudflare/grade-worker/*serviceAccount*.json
+cloudflare/grade-worker/*.pem
+# migration reports (may contain student data) - keep local only
+scripts/migration-reports/
+*-adminsdk-*.json
+*firebase-adminsdk*.json
+# Additional local/generated/private artifacts
+**/.wrangler/
+**/.kotlin/
+**/ephemeral/
+**/local.properties
+**/GeneratedPluginRegistrant.java
+**/GeneratedPluginRegistrant.h
+**/GeneratedPluginRegistrant.m
+**/*.before-*
+**/*.backup
+**/*.bak
+scripts/migration-reports/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / local editor state
+.vscode/
+*.orig
+*.rej
+
+# Local snapshots and timestamped backups (no VCS history in this workspace)
+backups/
+*.bak-*
+*.before-*
+
+# Firebase / Flutter debug logs and emulator state
+.firebase/
+firebase-debug.log
+firestore-debug.log
+database-debug.log
+ui-debug.log
+coverage/
+
+# Build/package outputs outside build/
+*.apk
+*.aab
+*.ipa
+
+# iOS generated and CocoaPods artifacts
+ios/Flutter/Generated.xcconfig
+ios/Flutter/flutter_export_environment.sh
+ios/Flutter/ephemeral/
+ios/Flutter/App.framework
+ios/Flutter/Flutter.framework
+ios/Flutter/Flutter.podspec
+ios/Flutter/ServiceDefinitions.json
+ios/Pods/
+ios/.symlinks/
+ios/Runner.xcworkspace/xcuserdata/
+ios/Runner.xcodeproj/xcuserdata/
+
+# Additional signing credentials
+*.p12
+*.mobileprovision
+*.pem
+
+# Local environment overrides (keep templates)
+.env.*
+!.env.example
+
+# Additional credential protection
+*.p8
+*service-account*.json
+*serviceAccount*.json
